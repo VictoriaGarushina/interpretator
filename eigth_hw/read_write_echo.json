@@ -1,0 +1,13 @@
+{
+  "scope": {
+    "decls": [
+      { "name": "x", "spec": {} }
+    ],
+    "body": {
+      "seq": {
+        "left": { "read": "x" },
+        "right": { "write": { "var": "x" } }
+      }
+    }
+  }
+}

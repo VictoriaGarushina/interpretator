@@ -1,0 +1,25 @@
+{
+  "scope": {
+    "decls": [
+      { "name": "x", "spec": {} },
+      { "name": "y", "spec": {} }
+    ],
+    "body": {
+      "seq": {
+        "left": { "read": "x" },
+        "right": {
+          "seq": {
+            "left": { "read": "y" },
+            "right": {
+              "write": {
+                "binop": "+",
+                "left": { "var": "x" },
+                "right": { "var": "y" }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
