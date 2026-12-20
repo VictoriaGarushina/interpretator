@@ -121,10 +121,12 @@ def compare(left, right):
 def binop(operator, left, right):
     if operator == ":":
         return SExpression("cons", [left, right])
-    if operator in ("==", "!=", "<", "<=", ">", ">="):
+    if operator == "==":
+        return int(type(left) is type(right) and left == right)
+    if operator in ("!=", "<", "<=", ">", ">="):
         result = compare(left, right)
         return int({
-            "==": result == 0, "!=": result != 0,
+            "!=": result != 0,
             "<": result < 0, "<=": result <= 0,
             ">": result > 0, ">=": result >= 0,
         }[operator])

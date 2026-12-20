@@ -19,40 +19,57 @@ class Compiler:
         self.label_counter += 1
         return label
 
-    def compile_pattern(self, pat):
-        if pat == "_":
-            return {"wildcard": True}
-        if not isinstance(pat, dict):
-            return pat
-        if "var" in pat:
-            return {"bind": {"name": pat["var"], "pattern": {"wildcard": True}}}
-        if "wildcard" in pat:
-            return {"wildcard": True}
-        if "binop" in pat and pat["binop"] == ":":
-            return {
-                "sexp": "cons",
-                "args": [
-                    self.compile_pattern(pat["left"]),
-                    self.compile_pattern(pat["right"])
-                ]
-            }
-        if "sexp" in pat:
-            return {
-                "sexp": pat["sexp"],
-                "args": [self.compile_pattern(p) for p in pat["args"]]
-            }
-        if "array" in pat:
-            return {
-                "array": [self.compile_pattern(p) for p in pat["array"]]
-            }
-        if "bind" in pat:
-            return {
-                "bind": {
-                    "name": pat["bind"]["name"],
-                    "pattern": self.compile_pattern(pat["bind"]["pattern"])
-                }
-            }
-        return pat
+    def load_pattern_value(self, path):
+        self.emit({"LD": "_"})
+        for index in path:
+            self.emit({"CONST": index})
+            self.emit("ELEM")
+
+    def compile_pattern(self, pattern, path, fail_label, bindings):
+        if isinstance(pattern, dict) and "wildcard" in pattern:
+            return
+        if not isinstance(pattern, dict):
+            self.load_pattern_value(path)
+            if pattern in ("#int", "#array", "#string", "#sexp"):
+                self.emit({"PATT": pattern[1:]})
+            else:
+                operation = "STRING" if isinstance(pattern, str) else "CONST"
+                self.emit({operation: pattern})
+                self.emit({"BINOP": "=="})
+            self.emit({"JZ": fail_label})
+            return
+
+        if "var" in pattern:
+            bindings.append((pattern["var"], path))
+            return
+        if "bind" in pattern:
+            binding = pattern["bind"]
+            self.compile_pattern(binding["pattern"], path, fail_label, bindings)
+            bindings.append((binding["name"], path))
+            return
+
+        if "array" in pattern:
+            children = pattern["array"]
+            self.load_pattern_value(path)
+            self.emit({"PATT": "array"})
+            self.emit({"JZ": fail_label})
+            self.load_pattern_value(path)
+            self.emit("LENGTH")
+            self.emit({"CONST": len(children)})
+            self.emit({"BINOP": "=="})
+        elif "sexp" in pattern or pattern.get("binop") == ":":
+            if "sexp" in pattern:
+                name, children = pattern["sexp"], pattern["args"]
+            else:
+                name, children = "cons", [pattern["left"], pattern["right"]]
+            self.load_pattern_value(path)
+            self.emit({"PATT": {"tag": {"name": name, "length": len(children)}}})
+        else:
+            raise CompilerError(f"Unknown pattern: {pattern!r}")
+
+        self.emit({"JZ": fail_label})
+        for index, child in enumerate(children):
+            self.compile_pattern(child, (*path, index), fail_label, bindings)
 
     def compile_expr(self, expr):
         if not isinstance(expr, dict):
@@ -139,18 +156,25 @@ class Compiler:
     def compile_switch(self, stmt):
         end_label = self.new_label("switch_end")
         self.compile_expr(stmt["scrutinee"])
+        self.emit("SCOPE")
+        self.emit({"ST": "_"})
+        self.emit("ENTER")
         for branch in stmt["branches"]:
             next_label = self.new_label("case")
-            pattern = self.compile_pattern(branch["pattern"])
-            self.emit("DUP")
-            self.emit({"MATCH": {"pattern": pattern, "fail": next_label}})
+            bindings = []
+            self.compile_pattern(branch["pattern"], (), next_label, bindings)
+            self.emit("SCOPE")
+            for name, path in bindings:
+                self.load_pattern_value(path)
+                self.emit({"ST": name})
+            self.emit("ENTER")
             self.compile_stmt(branch["branch"])
             self.emit("LEAVE")
             self.emit({"JMP": end_label})
             self.emit({"LABEL": next_label})
-        self.emit("FAIL")
+        self.emit("MF")
         self.emit({"LABEL": end_label})
-        self.emit("POP")
+        self.emit("LEAVE")
 
     def compile(self, ast):
         self.instructions = []

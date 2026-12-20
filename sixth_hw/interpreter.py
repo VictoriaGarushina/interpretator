@@ -1,5 +1,8 @@
+from __future__ import annotations
+
 import json
 import sys
+from dataclasses import dataclass
 
 from common import (
     InputReader, InterpreterError, SExpression, State, binop,
@@ -7,11 +10,18 @@ from common import (
 )
 
 
+@dataclass
+class Function:
+    params: list
+    body: dict | str
+
+
 class Interpreter(State):
     def __init__(self, program):
         super().__init__()
         self.program = program
         self.reader = InputReader()
+        self.call_results = []
 
     def eval_expr(self, expr):
         if "const" in expr:
@@ -34,7 +44,45 @@ class Interpreter(State):
             return get_element(value, index)
         if "length" in expr:
             return len(elements(self.eval_expr(expr["length"])))
+        if "call" in expr:
+            return self.call(expr["call"])
         raise InterpreterError(f"Unknown expression: {expr!r}")
+
+    def call(self, expr):
+        name = expr["fun"]
+        function = self.load(name)
+        if not isinstance(function, Function):
+            raise InterpreterError(f'"{name}" is not a function')
+        args = expr.get("args", [])
+        if len(args) != len(function.params):
+            raise InterpreterError(f'"{name}" expects {len(function.params)} arguments')
+        values = [self.eval_expr(arg) for arg in args]
+        self.scopes.append(dict(zip(function.params, values)))
+        self.call_results.append(0)
+        try:
+            self.execute(function.body)
+            return self.call_results[-1]
+        finally:
+            self.call_results.pop()
+            self.scopes.pop()
+
+    def execute_scope(self, node):
+        declarations = node.get("decls", [])
+        bindings = {decl["name"]: 0 for decl in declarations}
+        self.scopes.append(bindings)
+        try:
+            for decl in declarations:
+                spec = decl["spec"]
+                if isinstance(spec, dict) and "fun" in spec:
+                    fun = spec["fun"]
+                    bindings[decl["name"]] = Function(fun["args"], fun["body"])
+            for decl in declarations:
+                spec = decl["spec"]
+                if isinstance(spec, dict) and "expr" in spec:
+                    bindings[decl["name"]] = self.eval_expr(spec["expr"])
+            self.execute(node.get("body", "skip"))
+        finally:
+            self.scopes.pop()
 
     def execute(self, node):
         if node == "skip":
@@ -55,6 +103,17 @@ class Interpreter(State):
             self.store(node["read"], self.reader.read())
         elif "write" in node:
             print(format_value(self.eval_expr(node["write"])))
+        elif "scope" in node:
+            self.execute_scope(node["scope"])
+        elif "call" in node:
+            self.call(node["call"])
+        elif "return" in node:
+            ret = node["return"]
+            expr = ret.get("expr") if ret else None
+            if expr is not None:
+                if not self.call_results:
+                    raise InterpreterError("Return outside a function")
+                self.call_results[-1] = self.eval_expr(expr)
         elif "if" in node:
             stmt = node["if"]
             branch = "then" if truth(self.eval_expr(stmt["cond"])) else "else"

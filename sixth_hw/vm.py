@@ -15,6 +15,7 @@ class Interpreter(State):
         self.program = program
         self.stack = []
         self.labels = {}
+        self.declarations = None
         self.pc = 0
         self.reader = InputReader()
         for index, instruction in enumerate(program):
@@ -48,7 +49,7 @@ class Interpreter(State):
         elif name == "DUP":
             value = self.pop()
             self.stack.extend([value, value])
-        elif name == "POP":
+        elif name in ("POP", "DROP"):
             self.pop()
         elif name == "LENGTH":
             self.stack.append(len(elements(self.pop())))
@@ -61,10 +62,21 @@ class Interpreter(State):
             index = self.pop()
             value = self.pop()
             set_element(value, index, item)
+        elif name == "SCOPE":
+            if self.declarations is not None:
+                raise InterpreterError("Scope is already being declared")
+            self.declarations = {}
+        elif name == "ENTER":
+            if self.declarations is None:
+                raise InterpreterError("No scope to enter")
+            self.scopes.append(self.declarations)
+            self.declarations = None
         elif name == "LEAVE":
             if not self.scopes:
-                raise InterpreterError("No pattern scope to leave")
+                raise InterpreterError("No scope to leave")
             self.scopes.pop()
+        elif name == "MF":
+            raise InterpreterError("No matching pattern")
         elif name == "FAIL":
             raise InterpreterError(f"No matching pattern for {format_value(self.pop())}")
         else:
@@ -83,9 +95,16 @@ class Interpreter(State):
         elif operation == "STRING":
             self.stack.append(literal_value(argument))
         elif operation == "LD":
-            self.stack.append(self.load(argument))
+            if self.declarations is not None and argument in self.declarations:
+                self.stack.append(self.declarations[argument])
+            else:
+                self.stack.append(self.load(argument))
         elif operation == "ST":
-            self.store(argument, self.pop())
+            value = self.pop()
+            if self.declarations is not None:
+                self.declarations[argument] = value
+            else:
+                self.store(argument, value)
         elif operation == "BINOP":
             right = self.pop()
             left = self.pop()
@@ -105,6 +124,20 @@ class Interpreter(State):
         elif operation == "JNZ":
             if truth(self.pop()):
                 self.jump(argument)
+        elif operation == "PATT":
+            value = self.pop()
+            if isinstance(argument, dict) and "tag" in argument:
+                tag = argument["tag"]
+                matched = (
+                    isinstance(value, SExpression)
+                    and value.name == tag["name"]
+                    and len(value.args) == tag["length"]
+                )
+            elif argument in ("int", "array", "string", "sexp"):
+                matched = match_pattern(f"#{argument}", value, {})
+            else:
+                raise InterpreterError(f"Invalid PATT operand: {argument!r}")
+            self.stack.append(int(matched))
         elif operation == "MATCH":
             bindings = {}
             if match_pattern(argument["pattern"], self.pop(), bindings):
