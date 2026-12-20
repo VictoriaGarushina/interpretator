@@ -49,8 +49,15 @@ def generate_asm(bytecode):
     if not isinstance(bytecode, list):
         raise AssemblyError("Bytecode must be a JSON array")
     instructions = []
-    var_offsets = {}
+    scopes = [{}]
+    slot_count = 0
     labels = {}
+
+    def allocate_slot():
+        nonlocal slot_count
+        slot_count += 1
+        return -8 * slot_count
+
     for inst in bytecode:
         if isinstance(inst, str):
             op, value = inst, None
@@ -61,15 +68,32 @@ def generate_asm(bytecode):
         if op in ("LD", "ST", "LABEL", "JMP", "JZ", "JNZ", "BINOP"):
             if not isinstance(value, str) or not value:
                 raise AssemblyError(f"{op} requires a nonempty string operand")
-        if op in ("LD", "ST") and value not in var_offsets:
-            var_offsets[value] = -8 * (len(var_offsets) + 1)
+        if op == "ENTER":
+            if value and value["functions"]:
+                raise AssemblyError("ARM64 supports only the main function")
+            scope = {name: allocate_slot() for name in value["vars"]} if value else {}
+            scopes.append(scope)
+            value = list(scope.values())
+        elif op == "LEAVE":
+            if len(scopes) == 1:
+                raise AssemblyError("LEAVE without ENTER")
+            scopes.pop()
+        elif op in ("LD", "ST"):
+            for scope in reversed(scopes):
+                if value in scope:
+                    value = scope[value]
+                    break
+            else:
+                offset = allocate_slot()
+                scopes[0][value] = offset
+                value = offset
         if op == "LABEL":
             if value in labels:
                 raise AssemblyError(f"Duplicate bytecode label: {value!r}")
             labels[value] = f"Lbytecode_{len(labels)}"
         instructions.append((op, value))
 
-    frame_size = (8 * len(var_offsets) + 15) // 16 * 16
+    frame_size = (8 * slot_count + 15) // 16 * 16
     asm = [".text", ".globl _main", ".p2align 2", "_main:"]
 
     def emit(*lines):
@@ -81,8 +105,7 @@ def generate_asm(bytecode):
     def pop(register="x0"):
         emit(f"ldr {register}, [sp], #16")
 
-    def access_local(operation, name):
-        offset = var_offsets[name]
+    def access_local(operation, offset):
         if offset >= -256:
             emit(f"{operation} x0, [x29, #{offset}]")
         else:
@@ -96,7 +119,13 @@ def generate_asm(bytecode):
         emit(f"sub sp, sp, #{frame_size}")
 
     for op, value in instructions:
-        if op in ("ENTER", "LEAVE"):
+        if op == "ENTER":
+            if value:
+                emit("mov x0, #0")
+                for offset in value:
+                    access_local("str", offset)
+            continue
+        if op == "LEAVE":
             continue
         if op == "CONST":
             emit(*load_integer("x0", value))
@@ -110,6 +139,8 @@ def generate_asm(bytecode):
         elif op == "BINOP":
             pop("x1")
             pop()
+            if value in ("/", "%"):
+                emit("cbz x1, Lruntime_error")
             emit(*lower_binop(value))
             push()
         elif op == "READ":
@@ -167,13 +198,13 @@ def generate_asm(bytecode):
         "add x0, x0, Lread_format@PAGEOFF",
         "bl _scanf",
         "cmp w0, #1",
-        "b.ne Lread_error",
+        "b.ne Lruntime_error",
         "ldr x0, [sp, #8]",
         "mov sp, x29",
         "ldp x29, x30, [sp], #16",
         "ret",
     )
-    asm.append("Lread_error:")
+    asm.append("Lruntime_error:")
     emit("mov w0, #1", "bl _exit", "brk #0")
     asm.extend((
         "",
@@ -193,7 +224,7 @@ def main():
             assembly = generate_asm(json.load(file))
         with open(sys.argv[2], "w", encoding="utf-8") as file:
             file.write(assembly)
-    except (OSError, ValueError, AssemblyError) as error:
+    except (OSError, ValueError, KeyError, AssemblyError) as error:
         print(f"ARM64 compilation error: {error}", file=sys.stderr)
         return 1
     return 0

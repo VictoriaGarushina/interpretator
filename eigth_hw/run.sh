@@ -1,24 +1,16 @@
 #!/bin/bash
-set -e
+set -eu
 
-if [ -z "$1" ]; then
-  echo "Usage: ./run.sh <ast.json>"
+if [ "$#" -ne 1 ]; then
+  echo "Usage: ./run.sh <ast.json>" >&2
   exit 1
 fi
 
-AST_FILE=$1
-BC_FILE="out.json"
-ASM_FILE="main.s"
-EXEC_FILE="my_prog"
+SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd)
+BUILD_DIR=$(mktemp -d)
+trap 'rm -rf -- "$BUILD_DIR"' EXIT
 
-echo "1. Компиляция AST в байт-код..."
-python3 compiler.py "$AST_FILE" "$BC_FILE"
-
-echo "2. Генерация ARM64 ассемблера..."
-python3 asm_compiler.py "$BC_FILE" "$ASM_FILE"
-
-echo "3. Сборка Clang..."
-clang -arch arm64 "$ASM_FILE" -o "$EXEC_FILE"
-
-echo "4. Запуск:"
-./"$EXEC_FILE"
+python3 "$SCRIPT_DIR/compiler.py" "$1" "$BUILD_DIR/program.bc.json"
+python3 "$SCRIPT_DIR/asm_compiler.py" "$BUILD_DIR/program.bc.json" "$BUILD_DIR/main.s"
+clang -arch arm64 "$BUILD_DIR/main.s" -o "$BUILD_DIR/program"
+"$BUILD_DIR/program"

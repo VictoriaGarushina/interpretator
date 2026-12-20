@@ -10,7 +10,6 @@ class Compiler:
     def __init__(self):
         self.instructions = []
         self.label_counter = 0
-        self.func_params = {}
 
     def emit(self, instruction):
         self.instructions.append(instruction)
@@ -20,40 +19,57 @@ class Compiler:
         self.label_counter += 1
         return label
 
-    def compile_pattern(self, pat):
-        if pat == "_":
-            return {"wildcard": True}
-        if not isinstance(pat, dict):
-            return pat
-        if "var" in pat:
-            return {"bind": {"name": pat["var"], "pattern": {"wildcard": True}}}
-        if "wildcard" in pat:
-            return {"wildcard": True}
-        if "binop" in pat and pat["binop"] == ":":
-            return {
-                "sexp": "cons",
-                "args": [
-                    self.compile_pattern(pat["left"]),
-                    self.compile_pattern(pat["right"])
-                ]
-            }
-        if "sexp" in pat:
-            return {
-                "sexp": pat["sexp"],
-                "args": [self.compile_pattern(p) for p in pat["args"]]
-            }
-        if "array" in pat:
-            return {
-                "array": [self.compile_pattern(p) for p in pat["array"]]
-            }
-        if "bind" in pat:
-            return {
-                "bind": {
-                    "name": pat["bind"]["name"],
-                    "pattern": self.compile_pattern(pat["bind"]["pattern"])
-                }
-            }
-        return pat
+    def load_pattern_value(self, path):
+        self.emit({"LD": "_"})
+        for index in path:
+            self.emit({"CONST": index})
+            self.emit("ELEM")
+
+    def compile_pattern(self, pattern, path, fail_label, bindings):
+        if isinstance(pattern, dict) and "wildcard" in pattern:
+            return
+        if not isinstance(pattern, dict):
+            self.load_pattern_value(path)
+            if pattern in ("#int", "#array", "#string", "#sexp"):
+                self.emit({"PATT": pattern[1:]})
+            else:
+                operation = "STRING" if isinstance(pattern, str) else "CONST"
+                self.emit({operation: pattern})
+                self.emit({"BINOP": "=="})
+            self.emit({"JZ": fail_label})
+            return
+
+        if "var" in pattern:
+            bindings.append((pattern["var"], path))
+            return
+        if "bind" in pattern:
+            binding = pattern["bind"]
+            self.compile_pattern(binding["pattern"], path, fail_label, bindings)
+            bindings.append((binding["name"], path))
+            return
+
+        if "array" in pattern:
+            children = pattern["array"]
+            self.load_pattern_value(path)
+            self.emit({"PATT": "array"})
+            self.emit({"JZ": fail_label})
+            self.load_pattern_value(path)
+            self.emit("LENGTH")
+            self.emit({"CONST": len(children)})
+            self.emit({"BINOP": "=="})
+        elif "sexp" in pattern or pattern.get("binop") == ":":
+            if "sexp" in pattern:
+                name, children = pattern["sexp"], pattern["args"]
+            else:
+                name, children = "cons", [pattern["left"], pattern["right"]]
+            self.load_pattern_value(path)
+            self.emit({"PATT": {"tag": {"name": name, "length": len(children)}}})
+        else:
+            raise CompilerError(f"Unknown pattern: {pattern!r}")
+
+        self.emit({"JZ": fail_label})
+        for index, child in enumerate(children):
+            self.compile_pattern(child, (*path, index), fail_label, bindings)
 
     def compile_expr(self, expr):
         if not isinstance(expr, dict):
@@ -89,8 +105,7 @@ class Compiler:
             args = call.get("args", [])
             for arg in args:
                 self.compile_expr(arg)
-            params = self.func_params.get(fun_name, [])
-            self.emit({"CALL": {"name": fun_name, "params": params}})
+            self.emit({"CALL": {"name": fun_name, "argc": len(args)}})
         else:
             raise CompilerError(f"Unknown expression: {expr!r}")
 
@@ -99,17 +114,15 @@ class Compiler:
             return
         if not isinstance(node, dict):
             raise CompilerError(f"Expected statement object, got: {node!r}")
-        
+
         if "scope" in node:
             self.compile_scope(node["scope"])
             return
         if "return" in node:
-            ret = node["return"]
-            if "expr" in ret and ret["expr"] is not None:
-                self.compile_expr(ret["expr"])
-            else:
-                self.emit({"CONST": 0})
-            self.emit("RET")
+            expr = (node["return"] or {}).get("expr")
+            if expr is not None:
+                self.compile_expr(expr)
+                self.emit("SET_RESULT")
             return
         if "call" in node:
             self.compile_expr(node)
@@ -162,59 +175,69 @@ class Compiler:
             raise CompilerError(f"Unknown statement: {node!r}")
 
     def compile_scope(self, node):
-        decls = node.get("decls", [])
-        body = node.get("body", "skip")
-        
-        old_func_params = self.func_params.copy()
-        self.emit("ENTER")
-        
-        functions = [decl for decl in decls if "fun" in decl["spec"]]
-        if functions:
+        variables = {}
+        functions = {}
+        for decl in node.get("decls", []):
+            name, spec = decl["name"], decl["spec"]
+            if name in variables or name in functions:
+                raise CompilerError(f"Duplicate declaration: {name}")
+            if spec == "var":
+                variables[name] = None
+            elif isinstance(spec, dict) and "fun" in spec:
+                functions[name] = spec["fun"]
+            elif isinstance(spec, dict):
+                variables[name] = spec.get("expr")
+            else:
+                raise CompilerError(f"Unknown declaration: {spec!r}")
+
+        entries = {
+            name: {"label": self.new_label("fun_" + name), "params": fun["args"]}
+            for name, fun in functions.items()
+        }
+        self.emit({"ENTER": {"vars": list(variables), "functions": entries}})
+        if entries:
             skip_label = self.new_label("skip_decls")
             self.emit({"JMP": skip_label})
-
-            for decl in functions:
-                name = decl["name"]
-                fun = decl["spec"]["fun"]
-                self.func_params[name] = fun["args"]
-                self.emit({"LABEL": f"L_fun_{name}"})
+            for name, fun in functions.items():
+                self.emit({"LABEL": entries[name]["label"]})
                 self.compile_stmt(fun["body"])
-                self.emit({"CONST": 0})
                 self.emit("RET")
-
             self.emit({"LABEL": skip_label})
 
-        for decl in decls:
-            spec = decl["spec"]
-            if "fun" in spec:
-                continue
-            self.compile_expr(spec.get("expr", {"const": 0}))
-            self.emit({"ST": decl["name"]})
+        for name, initializer in variables.items():
+            if initializer is not None:
+                self.compile_expr(initializer)
+                self.emit({"ST": name})
 
-        self.compile_stmt(body)
+        self.compile_stmt(node.get("body", "skip"))
         self.emit("LEAVE")
-        self.func_params = old_func_params
 
     def compile_switch(self, stmt):
         end_label = self.new_label("switch_end")
         self.compile_expr(stmt["scrutinee"])
+        self.emit("SCOPE")
+        self.emit({"ST": "_"})
+        self.emit("ENTER")
         for branch in stmt["branches"]:
             next_label = self.new_label("case")
-            pattern = self.compile_pattern(branch["pattern"])
-            self.emit("DUP")
-            self.emit({"MATCH": {"pattern": pattern, "fail": next_label}})
+            bindings = []
+            self.compile_pattern(branch["pattern"], (), next_label, bindings)
+            self.emit("SCOPE")
+            for name, path in bindings:
+                self.load_pattern_value(path)
+                self.emit({"ST": name})
+            self.emit("ENTER")
             self.compile_stmt(branch["branch"])
             self.emit("LEAVE")
             self.emit({"JMP": end_label})
             self.emit({"LABEL": next_label})
-        self.emit("FAIL")
+        self.emit("MF")
         self.emit({"LABEL": end_label})
-        self.emit("POP")
+        self.emit("LEAVE")
 
     def compile(self, ast):
         self.instructions = []
         self.label_counter = 0
-        self.func_params = {}
         self.compile_stmt(ast)
         return self.instructions
 
